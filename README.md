@@ -13,6 +13,12 @@ Maybe you don't need it. I need it >.<
 
 # Updates
 
+- 17-12-2026 (1.6.6) - SECURITY FIX, please update
+  - The terminal panel is now disabled by default, because anyone who could reach your ComfyUI server could use it to run commands on your machine. To turn it back on, start ComfyUI with the environment variable `NSIDEBAR_ENABLE_TERMINAL=1` (only do this on a machine nobody else can reach).
+  - The workflow panel can now only read, rename and delete `.json` files inside your workflow folders.
+  - The assets downloader can now only save into ComfyUI's model folders, your workflow folders and the download folders that were set when ComfyUI started. If you change a download folder, restart ComfyUI.
+  - Sidebar requests that reach a local-only ComfyUI with a non-local `Host` header are refused (protection against DNS rebinding). If you use a reverse proxy, add its host name to `NSIDEBAR_ALLOWED_HOSTS` (comma separated).
+
 - 08-09-2024
   - Custom shortcuts!
 
@@ -21,7 +27,7 @@ Maybe you don't need it. I need it >.<
   - Added the ability to directly download CIVITAI models into chosen folders (this includes Checkpoint, Textual Inversion, Hypernetwork, Aesthetic Gradient, LORA, LoCon, DoRA, Controlnet, Upscaler, Motion Module, VAE, Poses, Wildcards, Workflows). [More Info](#assets-downloader).
   - Added the ability to import/export your settings.
   - EXPERIMENTAL: You can now embed ComfyUI's native bar within the n-sidebar
-  - EXPERIMENTAL: Added a small console (useful if you don’t have direct access to the machine). If you want to remove this feature, simply delete the `terminal` folder within `ComfyUI-N-Sidebar/app/panels`
+  - EXPERIMENTAL: Added a small console (useful if you don’t have direct access to the machine). Since 1.6.6 it is disabled unless ComfyUI is started with `NSIDEBAR_ENABLE_TERMINAL=1`.
   - EXPERIMENTAL: Added the ability to edit the layout of the bar, this functionality is highly unstable and its use may lead to unexpected behaviors
   - Redesigned configuration menu
   - Fixed some bugs
@@ -190,6 +196,7 @@ This feature is enabled by default, you can disable it in the settings. I've use
 
 This new panel allows you to download CIVITAI models (Checkpoint, TextualInversion, Hypernetwork, AestheticGradient, LORA, LoCon, DoRA, Controlnet, Upscaler, MotionModule, VAE, Poses, Wildcards, Workflows).  
 The various models will be downloaded into the folders set in the settings.  
+For security, downloads are only saved inside ComfyUI's model folders, your workflow folders, or the download folders that were set when ComfyUI started: after changing a download folder, restart ComfyUI.  
 There is also the option to rebuild the "My Library" section (the dots at the top right corner):  
 once the reference folders are set in the settings, by launching the rebuild, the already existing models will be identified and added to the library (if they exist in the CivitAI database).
 
