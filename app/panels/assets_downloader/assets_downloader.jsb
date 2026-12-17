@@ -339,8 +339,8 @@ setupWebSocket();
             return;
         }
 
-        let response = await fetch('/sidebar/models/delete' + '?id=' + id, {
-            method: 'GET',
+        let response = await fetch('/sidebar/models/delete' + '?id=' + encodeURIComponent(id), {
+            method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
             },

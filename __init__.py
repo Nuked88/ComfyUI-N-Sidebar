@@ -247,6 +247,159 @@ def check_model_existence(metadata_path, config_manager, id_model=None):
 
 
 
+################################################################################################################
+# Security helpers
+#
+# ComfyUI has no authentication, so every /sidebar route can be called by anyone who can reach the server.
+# These helpers keep the sidebar routes from being usable to run commands or to touch files outside the
+# folders the sidebar actually works with. See GHSA-5hjw-rhrr-g53c.
+################################################################################################################
+import re
+import ipaddress
+from functools import wraps
+
+# The terminal panel runs shell commands. It is off unless the person starting ComfyUI opts in.
+TERMINAL_ENABLED = os.environ.get("NSIDEBAR_ENABLE_TERMINAL", "").strip().lower() in ("1", "true", "yes", "on")
+
+# Extra Host names accepted when ComfyUI is only reachable through loopback (e.g. behind a reverse proxy).
+EXTRA_ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("NSIDEBAR_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+DOWNLOAD_ALLOWED_EXTENSIONS = {
+    ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".gguf",
+    ".zip", ".json", ".txt", ".yaml", ".yml",
+    ".png", ".jpg", ".jpeg", ".webp",
+}
+IMAGE_ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm"}
+
+
+def _is_loopback_name(host):
+    host = (host or "").strip().strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_without_port(host_header):
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else host[1:]
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
+def _listen_is_loopback():
+    try:
+        from comfy.cli_args import args
+        listen = getattr(args, "listen", None) or "127.0.0.1"
+    except Exception:
+        return True
+    addresses = [a.strip() for a in str(listen).split(",") if a.strip()]
+    return bool(addresses) and all(_is_loopback_name(a) for a in addresses)
+
+
+LISTEN_IS_LOOPBACK = _listen_is_loopback()
+
+
+def is_request_host_allowed(request):
+    """DNS-rebinding guard: a request that reaches us through loopback must name a loopback host."""
+    host = _host_without_port(request.headers.get("Host", ""))
+    if _is_loopback_name(host) or host in EXTRA_ALLOWED_HOSTS:
+        return True
+    if LISTEN_IS_LOOPBACK or _is_loopback_name(request.remote):
+        return False
+    return True
+
+
+def sidebar_route(method, path):
+    """Register a /sidebar route with the Host guard applied."""
+    def decorator(handler):
+        @wraps(handler)
+        async def guarded(request):
+            if not is_request_host_allowed(request):
+                print(f"[N-Sidebar] Refused {request.method} {request.path}: Host '{request.headers.get('Host', '')}' is not allowed. "
+                      f"If you use a reverse proxy, add its host name to NSIDEBAR_ALLOWED_HOSTS.")
+                return web.json_response({"error": "Host not allowed"}, status=403)
+            return await handler(request)
+        getattr(server.PromptServer.instance.routes, method)(path)(guarded)
+        return guarded
+    return decorator
+
+
+def _real(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def is_path_inside(path, roots):
+    """True if `path` (after resolving symlinks and '..') is one of `roots` or inside one of them."""
+    try:
+        real_path = _real(path)
+    except (TypeError, ValueError):
+        return False
+    for root in roots:
+        if not root:
+            continue
+        real_root = _real(root)
+        try:
+            if os.path.commonpath([real_path, real_root]) == real_root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _custom_nodes_dirs():
+    dirs = []
+    try:
+        dirs.extend(folder_paths.get_folder_paths("custom_nodes"))
+    except Exception:
+        pass
+    dirs.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    return dirs
+
+
+def _is_safe_download_root(root):
+    """A download root must not be (or contain) a folder that holds code ComfyUI loads."""
+    if not root or not os.path.isdir(root):
+        return False
+    for code_dir in _custom_nodes_dirs():
+        if is_path_inside(code_dir, [root]) or is_path_inside(root, [code_dir]):
+            return False
+    return True
+
+
+def snapshot_download_dirs(config):
+    """Download folders configured in settings.json when ComfyUI started.
+
+    The settings API has no authentication, so folders changed at runtime only count after a restart.
+    """
+    dirs = []
+    for key, value in (config.data or {}).items():
+        if key.startswith("sb_w_") and isinstance(value, str) and value.strip():
+            dirs.append(value.strip())
+    return dirs
+
+
+def get_download_roots():
+    roots = []
+    try:
+        roots.append(folder_paths.models_dir)
+        for name, entry in folder_paths.folder_names_and_paths.items():
+            if name == "custom_nodes":
+                continue
+            roots.extend(entry[0])
+    except Exception:
+        pass
+    roots.extend(workflow_dirs)
+    roots.extend(startup_download_dirs)
+    return [r for r in roots if _is_safe_download_root(r)]
+
+
 print("ComfyUI-N-Sidebar is loading...") 
     
 
@@ -283,6 +436,9 @@ if os.path.isdir(default_path):
 
 
 
+startup_download_dirs = snapshot_download_dirs(config_manager)
+
+
 list_panels = os.path.join(os.path.dirname(os.path.realpath(__file__)),"app","panels")
 
 list_workflows_array = []
@@ -295,7 +451,7 @@ for folder in folders:
 
 
 
-@server.PromptServer.instance.routes.get("/sidebar/current" )
+@sidebar_route("get", "/sidebar/current" )
 async def s_get(request):
     #current directory
     current_dir = os.path.dirname(os.path.realpath(__file__))
@@ -306,7 +462,7 @@ async def s_get(request):
 
 
 
-@server.PromptServer.instance.routes.get("/sidebar/backup" )
+@sidebar_route("get", "/sidebar/backup" )
 async def s_get(request):
     backup_path = file_path + ".bak"
 
@@ -322,7 +478,7 @@ async def s_get(request):
 
 
 
-@server.PromptServer.instance.routes.get("/sidebar/workflows" )
+@sidebar_route("get", "/sidebar/workflows" )
 async def s_get(request):
     workflows_dict = {}
     existing_names = set()
@@ -336,27 +492,37 @@ async def s_get(request):
 
 
 
-@server.PromptServer.instance.routes.post("/sidebar/workflow")
+@sidebar_route("post", "/sidebar/workflow")
 async def s_get(request):
 
     data = await request.json()
 
-    action = data["action"]
+    action = data.get("action")
+    raw_path = data.get("path")
+
+    # Only .json files inside the configured workflow folders can be read, renamed or deleted.
+    if not isinstance(raw_path, str) or not raw_path.lower().endswith(".json") \
+            or not is_path_inside(raw_path, workflow_dirs) or not os.path.isfile(raw_path):
+        return web.Response(status=403)
+
+    path = Path(os.path.realpath(raw_path))
 
     if action == "delete":
-        path = Path(data["path"])
         os.remove(path)
         result = {"result": "OK"}
         return web.json_response(result, content_type='application/json')
 
     elif action == "rename":
-        path = Path(data["path"])
-        newName = data["newName"]
-        
-        if not path.exists():
-                raise FileNotFoundError(f"The system cannot find the path specified: {path}")
+        newName = data.get("newName")
 
-        new_path = path.with_name(newName).with_suffix('.json')
+        if not isinstance(newName, str) or not newName.strip() or newName.strip() in (".", "..") \
+                or any(c in newName for c in ('/', '\\', '\0')):
+            return web.json_response({"result": "Invalid name!"}, content_type='application/json', status=400)
+
+        new_path = path.with_name(newName.strip()).with_suffix('.json')
+
+        if not is_path_inside(new_path, [str(path.parent)]):
+            return web.Response(status=403)
 
         if new_path.exists():
             result = {"result": "File already exists!"}
@@ -366,26 +532,19 @@ async def s_get(request):
             result = {"result": "OK"}
         return web.json_response(result, content_type='application/json')
     else:
-        file = data["path"]
-
-        # if file exists
-        if os.path.isfile(file):
-        
-            return web.FileResponse(file)
-        else:
-            return web.Response(status=403)
+        return web.FileResponse(path)
 
 
 
 
-@server.PromptServer.instance.routes.get("/sidebar/panels" )
+@sidebar_route("get", "/sidebar/panels" )
 async def s_get(request):
     result = {"panels": list_panels_array}
     return web.json_response(result, content_type='application/json')
 
  
 
-@server.PromptServer.instance.routes.post("/sidebar/settings" )
+@sidebar_route("post", "/sidebar/settings" )
 async def s_get(request):
     data = await request.json()
     action = data["action"]
@@ -426,7 +585,7 @@ async def s_get(request):
         return web.json_response(result, content_type='application/json')
 
 
-@server.PromptServer.instance.routes.get("/sidebar/internal_settings" )
+@sidebar_route("get", "/sidebar/internal_settings" )
 async def s_get(request):
     get_internal_settings = config_manager.get_internal_settings()
 
@@ -434,7 +593,7 @@ async def s_get(request):
 
 
 # Endpoint export config
-@server.PromptServer.instance.routes.post('/sidebar/export')
+@sidebar_route("post", '/sidebar/export')
 async def export_config(request):
     data = await request.json()
     selected_items = data['selected_items']
@@ -478,7 +637,7 @@ async def export_config(request):
     })
 
 
-@server.PromptServer.instance.routes.post('/sidebar/import')
+@sidebar_route("post", '/sidebar/import')
 async def import_config(request):
     # Crea un lettore di multipart per leggere file e altri dati
     reader = await request.multipart()
@@ -541,7 +700,7 @@ async def import_config(request):
 
     return web.json_response({'status': 'success'})
 
-@server.PromptServer.instance.routes.post("/sidebar/restorelayout")
+@sidebar_route("post", "/sidebar/restorelayout")
 async def restore_layout(request):
     try:
         # Check if the backup file exists
@@ -568,7 +727,7 @@ async def restore_layout(request):
         return web.json_response(result, content_type='application/json', status=500)
     
 
-@server.PromptServer.instance.routes.post("/sidebar/savelayout")
+@sidebar_route("post", "/sidebar/savelayout")
 async def save_layout(request):
     try:
         # Otteniamo i dati JSON dalla richiesta POST
@@ -594,7 +753,7 @@ async def save_layout(request):
         return web.json_response(result, content_type='application/json', status=500)
     
 
-@server.PromptServer.instance.routes.get("/sidebar/views")
+@sidebar_route("get", "/sidebar/views")
 async def s_get(request):
     # if file exists
     if os.path.isfile(views_path):
@@ -603,7 +762,7 @@ async def s_get(request):
     else:
         return web.Response(status=403)
 
-@server.PromptServer.instance.routes.get("/sidebar/panels")
+@sidebar_route("get", "/sidebar/panels")
 async def s_get_panels(request):
     # Definisce il percorso della directory "panels"
     panels_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "app", "panels")
@@ -623,8 +782,14 @@ async def s_get_panels(request):
 
 
 
-@server.PromptServer.instance.routes.post("/sidebar/execute")
+@sidebar_route("post", "/sidebar/execute")
 async def execute(request):
+    # Running shell commands from the browser is dangerous because ComfyUI has no authentication.
+    # The terminal panel only works if ComfyUI was started with NSIDEBAR_ENABLE_TERMINAL=1.
+    if not TERMINAL_ENABLED:
+        return web.json_response({'output': "The terminal is disabled. To enable it, start ComfyUI with the "
+                                            "environment variable NSIDEBAR_ENABLE_TERMINAL=1. Anyone who can reach "
+                                            "your ComfyUI server can then run commands on this machine."}, status=403)
     try:
         data = await request.json()
         command = data.get('command', '')
@@ -653,7 +818,7 @@ async def fetch_data(request):
     return web.Response(text=data, content_type='application/json')
 
 
-@server.PromptServer.instance.routes.get("/sidebar/proxy/models")
+@sidebar_route("get", "/sidebar/proxy/models")
 async def proxy_models(request):
     try:
 
@@ -727,7 +892,7 @@ import traceback
 download_progress = {}
 download_tasks = {}
 downloads = {}
-@server.PromptServer.instance.routes.post('/sidebar/download')
+@sidebar_route("post", '/sidebar/download')
 async def download_model(request):
     try:
         data = await request.json()
@@ -738,6 +903,25 @@ async def download_model(request):
         image_url = data['image_url']
         image_type = data['image_type']
         nsfw = data['nsfw']
+
+        if not SAFE_ID_RE.match(str(id_download)):
+            return web.json_response({'error': 'Invalid id'}, status=400)
+        for key in ('model_file_name', 'model_type'):
+            value = data.get(key)
+            if not isinstance(value, str) or os.path.basename(value) != value or value in ('', '.', '..'):
+                return web.json_response({'error': f'Invalid {key}'}, status=400)
+        if not isinstance(model_url, str) or not model_url.lower().startswith(('https://', 'http://')):
+            return web.json_response({'error': 'Invalid url'}, status=400)
+        if image_url and (not isinstance(image_url, str) or not image_url.lower().startswith(('https://', 'http://'))):
+            return web.json_response({'error': 'Invalid image_url'}, status=400)
+        if not isinstance(save_path, str) or os.path.splitext(save_path)[1].lower() not in DOWNLOAD_ALLOWED_EXTENSIONS:
+            return web.json_response({'error': 'File type not allowed'}, status=400)
+        if not is_path_inside(os.path.dirname(save_path), get_download_roots()):
+            print(f"[N-Sidebar] Refused download to '{save_path}': it is not inside a models folder, a workflow folder "
+                  f"or a download folder configured when ComfyUI started. Restart ComfyUI after changing download folders.")
+            return web.json_response({'error': 'Download folder not allowed. If you just changed it, restart ComfyUI.'}, status=403)
+        save_path = os.path.realpath(save_path)
+        data['path'] = save_path
         metadata_current_path = os.path.join(metadata_path,"models", str(id_download))
         if not os.path.exists(metadata_current_path):
                 os.makedirs(metadata_current_path)
@@ -748,7 +932,9 @@ async def download_model(request):
 
         # Scarica l'immagine o il video e salvalo
         if image_url:
-            image_ext = os.path.splitext(image_url)[1]
+            image_ext = os.path.splitext(image_url.split('?')[0])[1].lower()
+            if image_ext not in IMAGE_ALLOWED_EXTENSIONS:
+                image_ext = ".jpg"
             if image_type == "image":
                 image_name = str(id_download) + image_ext
             else:
@@ -851,7 +1037,7 @@ async def download_model(request):
                     
                                     if saveInSubfolder == True:
 
-                                        save_path_zip = file_path.replace('.zip', '')
+                                        save_path_zip = file_path[:-len('.zip')]
                                         if not os.path.exists(os.path.dirname(save_path_zip)):
                                             os.makedirs(save_path_zip)
                                         shutil.unpack_archive(file_path, save_path_zip)
@@ -888,7 +1074,7 @@ async def download_model(request):
     except Exception as e:
         return web.json_response({'error': str(e)}, status=500)
 
-@server.PromptServer.instance.routes.post('/sidebar/pause')
+@sidebar_route("post", '/sidebar/pause')
 async def pause_download(request):
     try:
         data = await request.json()
@@ -914,7 +1100,7 @@ async def pause_download(request):
         return web.json_response({'error': str(e)}, status=500)
 
 
-@server.PromptServer.instance.routes.post('/sidebar/cancel')
+@sidebar_route("post", '/sidebar/cancel')
 async def cancel_download(request):
     try:
         data = await request.json()
@@ -943,7 +1129,7 @@ async def cancel_download(request):
     except Exception as e:
         return web.json_response({'error': str(e)}, status=500)
 
-@server.PromptServer.instance.routes.get('/sidebar/download/progress')
+@sidebar_route("get", '/sidebar/download/progress')
 async def get_progress(request):
     id_download = request.query.get('id')
     
@@ -983,7 +1169,7 @@ async def get_progress(request):
 
 
 ################################################################################################################
-@server.PromptServer.instance.routes.get('/sidebar/ws/progress')
+@sidebar_route("get", '/sidebar/ws/progress')
 async def websocket_handler(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
@@ -1043,7 +1229,7 @@ async def websocket_handler(request):
 
 
 
-@server.PromptServer.instance.routes.get('/sidebar/checkintegrity')
+@sidebar_route("get", '/sidebar/checkintegrity')
 async def get_progress(request):
     id_model = request.query.get('id')  
     if id_model:
@@ -1052,31 +1238,44 @@ async def get_progress(request):
         res=  check_model_existence(metadata_path, config_manager)
     return web.json_response(res, content_type='application/json')
 
-@server.PromptServer.instance.routes.get('/sidebar/models/image')
+@sidebar_route("get", '/sidebar/models/image')
 async def show_image(request):
-    id_model = request.query.get('id')  
-    image_name = request.query.get('image_name')   
-    image_current_path = os.path.join(metadata_path,"models", str(id_model), image_name)
+    id_model = request.query.get('id', '')
+    image_name = request.query.get('image_name', '')
+    if not SAFE_ID_RE.match(id_model) or not image_name or os.path.basename(image_name) != image_name:
+        return web.Response(status=403)
+    model_dir = os.path.join(metadata_path, "models", id_model)
+    image_current_path = os.path.join(model_dir, image_name)
+    if not is_path_inside(image_current_path, [model_dir]) or not os.path.isfile(image_current_path):
+        return web.Response(status=404)
 
     return web.FileResponse(image_current_path)
 
 
-@server.PromptServer.instance.routes.get('/sidebar/models/delete')
+@sidebar_route("post", '/sidebar/models/delete')
 async def delete_model(request):
-    id_model = request.query.get('id')
+    id_model = request.query.get('id', '')
+    if not SAFE_ID_RE.match(id_model):
+        return web.json_response({'error': 'Invalid id'}, status=400)
     res = check_model_existence(metadata_path, config_manager, id_model)
+    if not res:
+        return web.json_response({'error': 'Model not found'}, status=404)
 
-    model_info_current_path = os.path.join(metadata_path,"models", str(id_model))
-    model_current_path =  res[0].get("full_model_path")
-    model_current_path_part =  res[0].get("full_model_path")+".part"
+    model_info_current_path = os.path.join(metadata_path,"models", id_model)
+    model_current_path = res[0].get("full_model_path")
 
-    if os.path.exists(model_current_path):
-        #delete file
-        os.remove(model_current_path)
+    # Only delete model files that live in an allowed download folder.
+    if model_current_path and os.path.basename(res[0].get("model_file_name") or "") == res[0].get("model_file_name") \
+            and is_path_inside(model_current_path, get_download_roots()):
+        model_current_path_part = model_current_path + ".part"
 
-    #if some part are still there
-    if os.path.exists(model_current_path_part):
-        os.remove(model_current_path_part)
+        if os.path.isfile(model_current_path):
+            #delete file
+            os.remove(model_current_path)
+
+        #if some part are still there
+        if os.path.isfile(model_current_path_part):
+            os.remove(model_current_path_part)
 
 
     if os.path.exists(model_info_current_path):
@@ -1114,7 +1313,7 @@ async def get_model_info(model_id):
             else:
                 return None
 """
-@server.PromptServer.instance.routes.get('/sidebar/models/rebuild')
+@sidebar_route("get", '/sidebar/models/rebuild')
 async def rebuild_library(request):
     try:
         if downloads[0]['status'] == "running":
@@ -1250,7 +1449,7 @@ async def rebuild_library(request):
     return web.Response(text=json.dumps({'status': 'building'}), content_type='application/json')
 """
 
-@server.PromptServer.instance.routes.get('/sidebar/models/rebuild')
+@sidebar_route("get", '/sidebar/models/rebuild')
 async def rebuild_library(request):
     try:
         # Check if rebuilding is already in progress
